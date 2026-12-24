@@ -7,6 +7,9 @@
  * License:   MIT
  **************************************************************/
 #include "hecdsa256.h"
+#include "../hsecurezero.h"
+#include "../hconstanttime.h"
+#include "../hconstanttime_ecc.h"
 
 #define HECDSA256_NUM_DIGITS        (HECDSA256_BYTES / sizeof(uint64_t))
 #define HECDSA256_MAX_RETRY         (16)
@@ -71,7 +74,11 @@ struct hecdsa256_point_t
 static int hecdsa256_get_random_number(uint64_t * vli)
 {
 #ifndef HECDSA256_RAND
-    hgetrandom(vli,sizeof(uint64_t) * HECDSA256_NUM_DIGITS,0);
+    if(hgetrandom(vli,sizeof(uint64_t) * HECDSA256_NUM_DIGITS,0) != (hgetrandom_ssize_t)(sizeof(uint64_t) * HECDSA256_NUM_DIGITS))
+    {
+        hsecure_zero(vli,sizeof(uint64_t) * HECDSA256_NUM_DIGITS);
+        return 0;
+    }
 #else
     uint64_t v;
     int i;
@@ -89,7 +96,7 @@ static int hecdsa256_get_random_number(uint64_t * vli)
 
 static void hecdsa256_vli_clear(uint64_t * vli)
 {
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
         vli[i] = 0;
@@ -97,14 +104,14 @@ static void hecdsa256_vli_clear(uint64_t * vli)
 
 static int hecdsa256_vli_iszero(const uint64_t * vli)
 {
-    int i;
+    uint64_t aggregate = 0;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
-        if(vli[i])
-            return 0;
+        aggregate |= vli[i];
     }
-    return 1;
+    return (int)hconstant_time_is_zero_u64(aggregate);
 }
 
 static uint64_t hecdsa256_vli_testbit(uint64_t * vli, unsigned int bit)
@@ -136,7 +143,7 @@ static unsigned int hecdsa256_vli_numbits(const uint64_t * vli)
 
 static void hecdsa256_vli_set(uint64_t * dst, const uint64_t * src)
 {
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
         dst[i] = src[i];
@@ -144,22 +151,25 @@ static void hecdsa256_vli_set(uint64_t * dst, const uint64_t * src)
 
 static int hecdsa256_vli_cmp(const uint64_t * left,const uint64_t * right)
 {
-    int i;
+    uint64_t borrow = 0;
+    uint64_t aggregate = 0;
+    uint64_t word = 0;
+    size_t i;
 
-    for(i = HECDSA256_NUM_DIGITS - 1; i >= 0; --i)
+    for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
-        if(left[i] > right[i])
-            return 1;
-        else if(left[i] < right[i])
-            return -1;
+        aggregate |= (left[i] ^ right[i]);
+        borrow = hct_sub_word(left[i], right[i], borrow, &word);
     }
-    return 0;
+    uint64_t is_equal = hconstant_time_is_zero_u64(aggregate);
+    int64_t sign = (int64_t)1 - (int64_t)(borrow << 1);
+    return (int)(sign * (int64_t)(is_equal ^ 1u));
 }
 
 static uint64_t hecdsa256_vli_lshift(uint64_t * result,const uint64_t * in, unsigned int shift)
 {
     uint64_t carry = 0;
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
@@ -187,14 +197,11 @@ static void hecdsa256_vli_rshift1(uint64_t * vli)
 static uint64_t hecdsa256_vli_add(uint64_t * result, const uint64_t * left,const uint64_t * right)
 {
     uint64_t carry = 0;
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
-        uint64_t sum = left[i] + right[i] + carry;
-        if(sum != left[i])
-            carry = (sum < left[i]);
-        result[i] = sum;
+        carry = hct_add_word(left[i], right[i], carry, &result[i]);
     }
     return carry;
 }
@@ -202,14 +209,11 @@ static uint64_t hecdsa256_vli_add(uint64_t * result, const uint64_t * left,const
 static uint64_t hecdsa256_vli_sub(uint64_t * result, const uint64_t * left, const uint64_t * right)
 {
     uint64_t borrow = 0;
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
-        uint64_t diff = left[i] - right[i] - borrow;
-        if(diff != left[i])
-            borrow = (diff > left[i]);
-        result[i] = diff;
+        borrow = hct_sub_word(left[i], right[i], borrow, &result[i]);
     }
     return borrow;
 }
@@ -268,139 +272,44 @@ static void hecdsa256_vli_mult(uint64_t * result,const uint64_t * left, const ui
     result[HECDSA256_NUM_DIGITS * 2 - 1] = r01.m_low;
 }
 
-static void hecdsa256_vli_square(uint64_t *result, uint64_t *left)
-{
-    struct hecdsa256_uint128_t r01 = { 0, 0 };
-    uint64_t r2 = 0;
-    unsigned int i, k;
-
-    for(k = 0; k < HECDSA256_NUM_DIGITS * 2 - 1; ++k)
-    {
-        unsigned int min = (k < HECDSA256_NUM_DIGITS ? 0 : (k + 1) - HECDSA256_NUM_DIGITS);
-        for(i = min; i <= k && i <= k - i; i++)
-        {
-            struct hecdsa256_uint128_t product = hecdsa256_mul_64_64(left[i], left[k - i]);
-            if(i < k - i)
-            {
-                r2 += product.m_high >> 63;
-                product.m_high = (product.m_high << 1) | (product.m_low >> 63);
-                product.m_low <<= 1;
-            }
-            r01 = hecdsa256_add_128_128(r01, product);
-            r2 += (r01.m_high < product.m_high);
-        }
-        result[k] = r01.m_low;
-        r01.m_low = r01.m_high;
-        r01.m_high = r2;
-        r2 = 0;
-    }
-    result[HECDSA256_NUM_DIGITS * 2 - 1] = r01.m_low;
-}
-
 static void hecdsa256_vli_modadd(uint64_t * result, const uint64_t * left,const uint64_t * right,const uint64_t * mod)
 {
-    uint64_t carry = hecdsa256_vli_add(result, left, right);
-    if(carry || hecdsa256_vli_cmp(result, mod) >= 0)
-        hecdsa256_vli_sub(result, result, mod);
+    uint64_t sum[HECDSA256_NUM_DIGITS];
+    uint64_t difference[HECDSA256_NUM_DIGITS];
+    uint64_t carry = hct_mp_add(sum, left, right, HECDSA256_NUM_DIGITS);
+    uint64_t borrow = hct_mp_sub(difference, sum, mod, HECDSA256_NUM_DIGITS);
+    uint64_t mask = hconstant_time_mask_u64((uint64_t)((carry != 0) || (borrow == 0)));
+    hct_mp_select(result, mask, difference, sum, HECDSA256_NUM_DIGITS);
+    hsecure_zero(sum, sizeof(sum));
+    hsecure_zero(difference, sizeof(difference));
 }
 
 static void hecdsa256_vli_modsub(uint64_t * result,const uint64_t * left,const uint64_t * right,const uint64_t * mod)
 {
-    uint64_t borrow = hecdsa256_vli_sub(result, left, right);
-    if(borrow)
-        hecdsa256_vli_add(result, result, mod);
+    uint64_t difference[HECDSA256_NUM_DIGITS];
+    uint64_t added[HECDSA256_NUM_DIGITS];
+    uint64_t borrow = hct_mp_sub(difference, left, right, HECDSA256_NUM_DIGITS);
+    hct_mp_add(added, difference, mod, HECDSA256_NUM_DIGITS);
+    uint64_t mask = hconstant_time_mask_u64(borrow);
+    hct_mp_select(result, mask, added, difference, HECDSA256_NUM_DIGITS);
+    hsecure_zero(difference, sizeof(difference));
+    hsecure_zero(added, sizeof(added));
 }
 
-static void hecdsa256_vli_mmod_fast(const hecdsa256_curve_t *curve,uint64_t * result, uint64_t * product)
-{
-    uint64_t tmp[HECDSA256_NUM_DIGITS];
-    int carry;
+static void hecdsa256_vli_modmult(uint64_t * result, const uint64_t * left, const uint64_t * right,const uint64_t * mod);
 
+static void hecdsa256_vli_modMult_fast(const hecdsa256_curve_t *curve,uint64_t * result, uint64_t * left, uint64_t * right)
+{
     if(curve==NULL)
     {
         curve=&hecdsa256_curve_secp256r1;
     }
-
-    hecdsa256_vli_set(result, product);
-
-    tmp[0] = 0;
-    tmp[1] = product[5] & 0xffffffff00000000ull;
-    tmp[2] = product[6];
-    tmp[3] = product[7];
-    carry = hecdsa256_vli_lshift(tmp, tmp, 1);
-    carry += hecdsa256_vli_add(result, result, tmp);
-
-    tmp[1] = product[6] << 32;
-    tmp[2] = (product[6] >> 32) | (product[7] << 32);
-    tmp[3] = product[7] >> 32;
-    carry += hecdsa256_vli_lshift(tmp, tmp, 1);
-    carry += hecdsa256_vli_add(result, result, tmp);
-
-    tmp[0] = product[4];
-    tmp[1] = product[5] & 0xffffffff;
-    tmp[2] = 0;
-    tmp[3] = product[7];
-    carry += hecdsa256_vli_add(result, result, tmp);
-
-    tmp[0] = (product[4] >> 32) | (product[5] << 32);
-    tmp[1] = (product[5] >> 32) | (product[6] & 0xffffffff00000000ull);
-    tmp[2] = product[7];
-    tmp[3] = (product[6] >> 32) | (product[4] << 32);
-    carry += hecdsa256_vli_add(result, result, tmp);
-
-    tmp[0] = (product[5] >> 32) | (product[6] << 32);
-    tmp[1] = (product[6] >> 32);
-    tmp[2] = 0;
-    tmp[3] = (product[4] & 0xffffffff) | (product[5] << 32);
-    carry -= hecdsa256_vli_sub(result, result, tmp);
-
-    tmp[0] = product[6];
-    tmp[1] = product[7];
-    tmp[2] = 0;
-    tmp[3] = (product[4] >> 32) | (product[5] & 0xffffffff00000000ull);
-    carry -= hecdsa256_vli_sub(result, result, tmp);
-
-    tmp[0] = (product[6] >> 32) | (product[7] << 32);
-    tmp[1] = (product[7] >> 32) | (product[4] << 32);
-    tmp[2] = (product[4] >> 32) | (product[5] << 32);
-    tmp[3] = (product[6] << 32);
-    carry -= hecdsa256_vli_sub(result, result, tmp);
-
-    tmp[0] = product[7];
-    tmp[1] = product[4] & 0xffffffff00000000ull;
-    tmp[2] = product[5];
-    tmp[3] = product[6] & 0xffffffff00000000ull;
-    carry -= hecdsa256_vli_sub(result, result, tmp);
-
-    if(carry < 0)
-    {
-        do
-        {
-            carry += hecdsa256_vli_add(result, result, curve->p);
-        }
-        while(carry < 0);
-    }
-    else
-    {
-        while(carry || hecdsa256_vli_cmp(curve->p, result) != 1)
-        {
-            carry -= hecdsa256_vli_sub(result, result, curve->p);
-        }
-    }
-}
-
-static void hecdsa256_vli_modMult_fast(const hecdsa256_curve_t *curve,uint64_t * result, uint64_t * left, uint64_t * right)
-{
-    uint64_t product[2 * HECDSA256_NUM_DIGITS];
-    hecdsa256_vli_mult(product, left, right);
-    hecdsa256_vli_mmod_fast(curve,result, product);
+    hecdsa256_vli_modmult(result,left,right,curve->p);
 }
 
 static void hecdsa256_vli_modSquare_fast(const hecdsa256_curve_t *curve,uint64_t * result, uint64_t * left)
 {
-    uint64_t product[2 * HECDSA256_NUM_DIGITS];
-    hecdsa256_vli_square(product, left);
-    hecdsa256_vli_mmod_fast(curve,result, product);
+    hecdsa256_vli_modMult_fast(curve,result,left,left);
 }
 
 static void hecdsa256_vli_modinv(uint64_t * result, const uint64_t * input,const uint64_t * mod)
@@ -471,6 +380,24 @@ static void hecdsa256_vli_modinv(uint64_t * result, const uint64_t * input,const
     hecdsa256_vli_set(result, u);
 }
 
+static void hecdsa256_vli_modmult_secret(uint64_t * result, const uint64_t * left, const uint64_t * right,const uint64_t * mod)
+{
+#if HECDSA_CONSTANT_TIME
+    hct_ecc_modmul(result,left,right,mod,HECDSA256_NUM_DIGITS);
+#else
+    hecdsa256_vli_modmult(result,left,right,mod);
+#endif
+}
+
+static void hecdsa256_vli_modinv_secret(uint64_t * result, const uint64_t * input,const uint64_t * mod)
+{
+#if HECDSA_CONSTANT_TIME
+    hct_ecc_modinv(result,input,mod,HECDSA256_NUM_DIGITS);
+#else
+    hecdsa256_vli_modinv(result,input,mod);
+#endif
+}
+
 static int hecdsa256_eccpoint_iszero(struct hecdsa256_point_t * point)
 {
     return (hecdsa256_vli_iszero(point->x) && hecdsa256_vli_iszero(point->y));
@@ -478,46 +405,71 @@ static int hecdsa256_eccpoint_iszero(struct hecdsa256_point_t * point)
 
 static void hecdsa256_eccpoint_double_jacobian(const hecdsa256_curve_t *curve,uint64_t * x1, uint64_t * y1, uint64_t * z1)
 {
-    uint64_t t4[HECDSA256_NUM_DIGITS];
-    uint64_t t5[HECDSA256_NUM_DIGITS];
+    uint64_t a[HECDSA256_NUM_DIGITS];
+    uint64_t A[HECDSA256_NUM_DIGITS];
+    uint64_t B[HECDSA256_NUM_DIGITS];
+    uint64_t C[HECDSA256_NUM_DIGITS];
+    uint64_t D[HECDSA256_NUM_DIGITS];
+    uint64_t E[HECDSA256_NUM_DIGITS];
+    uint64_t F[HECDSA256_NUM_DIGITS];
+    uint64_t tmp[HECDSA256_NUM_DIGITS];
+    uint64_t tmp2[HECDSA256_NUM_DIGITS];
+    uint64_t X3[HECDSA256_NUM_DIGITS];
+    uint64_t Y3[HECDSA256_NUM_DIGITS];
+    uint64_t Z3[HECDSA256_NUM_DIGITS];
 
     if(curve==NULL)
     {
         curve=&hecdsa256_curve_secp256r1;
     }
-
-    if(hecdsa256_vli_iszero(z1))
-        return;
-    hecdsa256_vli_modSquare_fast(curve,t4, y1);
-    hecdsa256_vli_modMult_fast(curve,t5, x1, t4);
-    hecdsa256_vli_modSquare_fast(curve,t4, t4);
-    hecdsa256_vli_modMult_fast(curve,y1, y1, z1);
-    hecdsa256_vli_modSquare_fast(curve,z1, z1);
-    hecdsa256_vli_modadd(x1, x1, z1, curve->p);
-    hecdsa256_vli_modadd(z1, z1, z1, curve->p);
-    hecdsa256_vli_modsub(z1, x1, z1, curve->p);
-    hecdsa256_vli_modMult_fast(curve,x1, x1, z1);
-    hecdsa256_vli_modadd(z1, x1, x1, curve->p);
-    hecdsa256_vli_modadd(x1, x1, z1, curve->p);
-    if(hecdsa256_vli_testbit(x1, 0))
+    if(hecdsa256_vli_iszero(z1) || hecdsa256_vli_iszero(y1))
     {
-        uint64_t carry = hecdsa256_vli_add(x1, x1, curve->p);
-        hecdsa256_vli_rshift1(x1);
-        x1[HECDSA256_NUM_DIGITS - 1] |= carry << 63;
+        return;
+    }
+
+    if(hecdsa256_vli_iszero(curve->a_inv))
+    {
+        hecdsa256_vli_clear(a);
     }
     else
     {
-        hecdsa256_vli_rshift1(x1);
+        hecdsa256_vli_sub(a,curve->p,curve->a_inv);
     }
-    hecdsa256_vli_modSquare_fast(curve,z1, x1);
-    hecdsa256_vli_modsub(z1, z1, t5, curve->p);
-    hecdsa256_vli_modsub(z1, z1, t5, curve->p);
-    hecdsa256_vli_modsub(t5, t5, z1, curve->p);
-    hecdsa256_vli_modMult_fast(curve,x1, x1, t5);
-    hecdsa256_vli_modsub(t4, x1, t4, curve->p);
-    hecdsa256_vli_set(x1, z1);
-    hecdsa256_vli_set(z1, y1);
-    hecdsa256_vli_set(y1, t4);
+
+    hecdsa256_vli_modSquare_fast(curve,A,x1);
+    hecdsa256_vli_modSquare_fast(curve,B,y1);
+    hecdsa256_vli_modSquare_fast(curve,C,B);
+
+    hecdsa256_vli_modadd(tmp,x1,B,curve->p);
+    hecdsa256_vli_modSquare_fast(curve,tmp,tmp);
+    hecdsa256_vli_modsub(tmp,tmp,A,curve->p);
+    hecdsa256_vli_modsub(tmp,tmp,C,curve->p);
+    hecdsa256_vli_modadd(D,tmp,tmp,curve->p);
+
+    hecdsa256_vli_modSquare_fast(curve,tmp,z1);
+    hecdsa256_vli_modSquare_fast(curve,tmp,tmp);
+    hecdsa256_vli_modMult_fast(curve,tmp,a,tmp);
+    hecdsa256_vli_modadd(E,A,A,curve->p);
+    hecdsa256_vli_modadd(E,E,A,curve->p);
+    hecdsa256_vli_modadd(E,E,tmp,curve->p);
+    hecdsa256_vli_modSquare_fast(curve,F,E);
+
+    hecdsa256_vli_modadd(tmp,D,D,curve->p);
+    hecdsa256_vli_modsub(X3,F,tmp,curve->p);
+
+    hecdsa256_vli_modsub(tmp,D,X3,curve->p);
+    hecdsa256_vli_modMult_fast(curve,tmp,E,tmp);
+    hecdsa256_vli_modadd(tmp2,C,C,curve->p);
+    hecdsa256_vli_modadd(tmp2,tmp2,tmp2,curve->p);
+    hecdsa256_vli_modadd(tmp2,tmp2,tmp2,curve->p);
+    hecdsa256_vli_modsub(Y3,tmp,tmp2,curve->p);
+
+    hecdsa256_vli_modMult_fast(curve,tmp,y1,z1);
+    hecdsa256_vli_modadd(Z3,tmp,tmp,curve->p);
+
+    hecdsa256_vli_set(x1,X3);
+    hecdsa256_vli_set(y1,Y3);
+    hecdsa256_vli_set(z1,Z3);
 }
 
 static void hecdsa256_apply_z(const hecdsa256_curve_t *curve,uint64_t * x1, uint64_t * y1, uint64_t * z)
@@ -530,6 +482,7 @@ static void hecdsa256_apply_z(const hecdsa256_curve_t *curve,uint64_t * x1, uint
     hecdsa256_vli_modMult_fast(curve,y1, y1, t1);
 }
 
+#if !HECDSA_CONSTANT_TIME
 static void hecdsa256_xycz_initial_double(const hecdsa256_curve_t *curve,uint64_t * x1, uint64_t * y1, uint64_t * x2, uint64_t * y2, uint64_t * initialz)
 {
     uint64_t z[HECDSA256_NUM_DIGITS];
@@ -549,6 +502,8 @@ static void hecdsa256_xycz_initial_double(const hecdsa256_curve_t *curve,uint64_
     hecdsa256_eccpoint_double_jacobian(curve,x1, y1, z);
     hecdsa256_apply_z(curve,x2, y2, z);
 }
+#endif
+
 
 static void hecdsa256_xycz_add(const hecdsa256_curve_t *curve,uint64_t * x1, uint64_t * y1, uint64_t * x2, uint64_t * y2)
 {
@@ -575,6 +530,7 @@ static void hecdsa256_xycz_add(const hecdsa256_curve_t *curve,uint64_t * x1, uin
     hecdsa256_vli_set(x2, t5);
 }
 
+#if !HECDSA_CONSTANT_TIME
 static void hecdsa256_xycz_addc(const hecdsa256_curve_t *curve,uint64_t * x1, uint64_t * y1, uint64_t * x2, uint64_t * y2)
 {
     uint64_t t5[HECDSA256_NUM_DIGITS];
@@ -607,9 +563,32 @@ static void hecdsa256_xycz_addc(const hecdsa256_curve_t *curve,uint64_t * x1, ui
     hecdsa256_vli_modsub(y1, t6, y1, curve->p);
     hecdsa256_vli_set(x1, t7);
 }
+#endif
+
 
 static void hecdsa256_eccpoint_mult(const hecdsa256_curve_t *curve,struct hecdsa256_point_t * result, struct hecdsa256_point_t * point, uint64_t * scalar, uint64_t * initialz)
 {
+    if(curve==NULL)
+    {
+        curve=&hecdsa256_curve_secp256r1;
+    }
+#if HECDSA_CONSTANT_TIME
+    (void)hct_ecc_scalar_mul(curve->p,curve->a_inv,HECDSA256_NUM_DIGITS,HECDSA256_BYTES*8,point->x,point->y,scalar,initialz,result->x,result->y);
+#else
+
+    if(hecdsa256_vli_iszero(scalar))
+    {
+        hecdsa256_vli_clear(result->x);
+        hecdsa256_vli_clear(result->y);
+        return;
+    }
+    if((hecdsa256_vli_numbits(scalar)==1) && (scalar[0]==1))
+    {
+        hecdsa256_vli_set(result->x,point->x);
+        hecdsa256_vli_set(result->y,point->y);
+        return;
+    }
+
     uint64_t Rx[2][HECDSA256_NUM_DIGITS];
     uint64_t Ry[2][HECDSA256_NUM_DIGITS];
     uint64_t z[HECDSA256_NUM_DIGITS];
@@ -641,11 +620,13 @@ static void hecdsa256_eccpoint_mult(const hecdsa256_curve_t *curve,struct hecdsa
     hecdsa256_apply_z(curve,Rx[0], Ry[0], z);
     hecdsa256_vli_set(result->x, Rx[0]);
     hecdsa256_vli_set(result->y, Ry[0]);
+
+#endif
 }
 
 static void hecdsa256_ecc_bytes2native(uint64_t * native, const uint8_t * bytes)
 {
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
@@ -657,7 +638,7 @@ static void hecdsa256_ecc_bytes2native(uint64_t * native, const uint8_t * bytes)
 
 static void hecdsa256_ecc_native2bytes(uint8_t * bytes, const uint64_t * native)
 {
-    int i;
+    size_t i;
 
     for(i = 0; i < HECDSA256_NUM_DIGITS; i++)
     {
@@ -694,22 +675,42 @@ static void hecdsa256_mod_sqrt(const hecdsa256_curve_t *curve,uint64_t * a)
     hecdsa256_vli_set(a, result);
 }
 
-static void hecdsa256_ecc_point_decompress(const hecdsa256_curve_t *curve,struct hecdsa256_point_t * point, const uint8_t * compressed)
+static int hecdsa256_ecc_point_decompress(const hecdsa256_curve_t *curve,struct hecdsa256_point_t * point, const uint8_t * compressed)
 {
+    uint64_t rhs[HECDSA256_NUM_DIGITS];
+    uint64_t check[HECDSA256_NUM_DIGITS];
 
     if(curve==NULL)
     {
         curve=&hecdsa256_curve_secp256r1;
     }
-
+    if((point==NULL) || (compressed==NULL))
+    {
+        return 0;
+    }
+    if((compressed[0]!=0x02) && (compressed[0]!=0x03))
+    {
+        return 0;
+    }
     hecdsa256_ecc_bytes2native(point->x, compressed + 1);
+    if(hecdsa256_vli_cmp(curve->p, point->x) != 1)
+    {
+        return 0;
+    }
     hecdsa256_vli_modSquare_fast(curve,point->y, point->x);
     hecdsa256_vli_modsub(point->y, point->y, curve->a_inv, curve->p);
     hecdsa256_vli_modMult_fast(curve,point->y, point->y, point->x);
     hecdsa256_vli_modadd(point->y, point->y, curve->b, curve->p);
+    memcpy(rhs,point->y,sizeof(rhs));
     hecdsa256_mod_sqrt(curve,point->y);
+    hecdsa256_vli_modSquare_fast(curve,check,point->y);
+    if(hecdsa256_vli_cmp(check,rhs) != 0)
+    {
+        return 0;
+    }
     if((point->y[0] & 0x01) != (compressed[0] & 0x01))
         hecdsa256_vli_sub(point->y, curve->p, point->y);
+    return 1;
 }
 
 static void hecdsa256_vli_modmult(uint64_t * result, const uint64_t * left, const uint64_t * right,const uint64_t * mod)
@@ -771,56 +772,119 @@ int hecdsa256_ecdh256_keygen(const hecdsa256_curve_t *curve,const hecdsa256_publ
     uint64_t lprivate[HECDSA256_NUM_DIGITS];
     uint64_t lrandom[HECDSA256_NUM_DIGITS];
 
+    if(curve==NULL)
+    {
+        curve=&hecdsa256_curve_secp256r1;
+    }
     if(!hecdsa256_get_random_number(lrandom))
+    {
+        hsecure_zero(lrandom,sizeof(lrandom));
+        hsecure_zero(lprivate,sizeof(lprivate));
+        hsecure_zero(shared_key,HECDSA256_SHARED_KEY_SIZE);
         return 0;
-    hecdsa256_ecc_point_decompress(curve,&lpublic, public_key);
+    }
+    if(!hecdsa256_ecc_point_decompress(curve,&lpublic, public_key))
+    {
+        hsecure_zero(lrandom,sizeof(lrandom));
+        hsecure_zero(lprivate,sizeof(lprivate));
+        hsecure_zero(shared_key,HECDSA256_SHARED_KEY_SIZE);
+        return 0;
+    }
     hecdsa256_ecc_bytes2native(lprivate, private_key);
+    if(hecdsa256_vli_iszero(lprivate) || (hecdsa256_vli_cmp(curve->n, lprivate) != 1))
+    {
+        hsecure_zero(lrandom,sizeof(lrandom));
+        hsecure_zero(lprivate,sizeof(lprivate));
+        hsecure_zero(shared_key,HECDSA256_SHARED_KEY_SIZE);
+        return 0;
+    }
     hecdsa256_eccpoint_mult(curve,&product, &lpublic, lprivate, lrandom);
     hecdsa256_ecc_native2bytes(shared_key, product.x);
-    return !hecdsa256_eccpoint_iszero(&product);
+    bool ok=!hecdsa256_eccpoint_iszero(&product);
+    if(!ok)
+    {
+        hsecure_zero(shared_key,HECDSA256_SHARED_KEY_SIZE);
+    }
+    hsecure_zero(lrandom,sizeof(lrandom));
+    hsecure_zero(lprivate,sizeof(lprivate));
+    return ok;
 }
 
+
+int hecdsa256_public_key_from_private(const hecdsa256_curve_t *curve,hecdsa256_public_key_t public_key,const hecdsa256_private_key_t private_key)
+{
+    uint64_t lprivate[HECDSA256_NUM_DIGITS];
+    struct hecdsa256_point_t lpublic;
+    struct hecdsa256_point_t curve_g;
+
+    if((public_key == NULL) || (private_key == NULL))
+    {
+        return 0;
+    }
+    if(curve==NULL)
+    {
+        curve=&hecdsa256_curve_secp256r1;
+    }
+    hecdsa256_ecc_bytes2native(lprivate,private_key);
+    if(hecdsa256_vli_iszero(lprivate) || (hecdsa256_vli_cmp(curve->n,lprivate) != 1))
+    {
+        hsecure_zero(lprivate,sizeof(lprivate));
+        return 0;
+    }
+    memcpy(&curve_g.x,curve->x,sizeof(curve->x));
+    memcpy(&curve_g.y,curve->y,sizeof(curve->y));
+    hecdsa256_eccpoint_mult(curve,&lpublic,&curve_g,lprivate,NULL);
+    if(hecdsa256_eccpoint_iszero(&lpublic))
+    {
+        hsecure_zero(lprivate,sizeof(lprivate));
+        return 0;
+    }
+    hecdsa256_ecc_native2bytes(public_key + 1,lpublic.x);
+    public_key[0] = 2 + (lpublic.y[0] & 0x01);
+    hsecure_zero(lprivate,sizeof(lprivate));
+    return 1;
+}
 
 int hecdsa256_keygen(const hecdsa256_curve_t *curve,hecdsa256_public_key_t public_key, hecdsa256_private_key_t private_key)
 {
     uint64_t lprivate[HECDSA256_NUM_DIGITS];
-    struct hecdsa256_point_t lpublic;
     int retry = 0;
 
     if(curve==NULL)
     {
         curve=&hecdsa256_curve_secp256r1;
     }
-
     do
     {
         if(!hecdsa256_get_random_number(lprivate) || (retry++ >= HECDSA256_MAX_RETRY))
+        {
+            hsecure_zero(lprivate,sizeof(lprivate));
+            hsecure_zero(private_key,HECDSA256_PRIVATE_KEY_SIZE);
+            hsecure_zero(public_key,HECDSA256_PUBLIC_KEY_SIZE);
             return 0;
-        if(hecdsa256_vli_iszero(lprivate))
-            continue;
-        if(hecdsa256_vli_cmp(curve->n, lprivate) != 1)
-            hecdsa256_vli_sub(lprivate, lprivate, curve->n);
-        struct hecdsa256_point_t curve_g;
-        memcpy(&curve_g.x,curve->x,sizeof(curve->x));
-        memcpy(&curve_g.y,curve->y,sizeof(curve->y));
-        hecdsa256_eccpoint_mult(curve,&lpublic, &curve_g, lprivate, NULL);
+        }
+        hecdsa256_ecc_native2bytes(private_key,lprivate);
     }
-    while(hecdsa256_eccpoint_iszero(&lpublic));
-    hecdsa256_ecc_native2bytes(private_key, lprivate);
-    hecdsa256_ecc_native2bytes(public_key + 1, lpublic.x);
-    public_key[0] = 2 + (lpublic.y[0] & 0x01);
-
+    while(!hecdsa256_public_key_from_private(curve,public_key,private_key));
+    hsecure_zero(lprivate,sizeof(lprivate));
     return 1;
 }
 
 int hecdsa256_public_key_decompress(const hecdsa256_curve_t *curve,const hecdsa256_public_key_t public_key,hecdsa256_public_decompress_key_t public_key_decompress)
 {
     struct hecdsa256_point_t lpublic;
+    if(public_key_decompress==NULL)
+    {
+        return 0;
+    }
     if(curve==NULL)
     {
         curve=&hecdsa256_curve_secp256r1;
     }
-    hecdsa256_ecc_point_decompress(curve,&lpublic, public_key);
+    if(!hecdsa256_ecc_point_decompress(curve,&lpublic, public_key))
+    {
+        return 0;
+    }
     hecdsa256_ecc_native2bytes(public_key_decompress, lpublic.x);
     hecdsa256_ecc_native2bytes(public_key_decompress+sizeof(lpublic.x), lpublic.y);
 
@@ -842,29 +906,46 @@ int hecdsa256_sign(const hecdsa256_curve_t *curve,const hecdsa256_private_key_t 
     memcpy(&curve_g.x,curve->x,sizeof(curve->x));
     memcpy(&curve_g.y,curve->y,sizeof(curve->y));
 
+    hecdsa256_ecc_bytes2native(tmp, private_key);
+    if(hecdsa256_vli_iszero(tmp) || (hecdsa256_vli_cmp(curve->n, tmp) != 1))
+    {
+        hsecure_zero(signature,HECDSA256_SIGNATURE_SIZE);
+        hsecure_zero(tmp,sizeof(tmp));
+        return 0;
+    }
 
-
-    do
+    for(;;)
     {
         if(!hecdsa256_get_random_number(k) || (retry++ >= HECDSA256_MAX_RETRY))
+        {
+            hsecure_zero(k,sizeof(k));
+            hsecure_zero(signature,HECDSA256_SIGNATURE_SIZE);
             return 0;
+        }
         if(hecdsa256_vli_iszero(k))
             continue;
-        if(hecdsa256_vli_cmp(curve->n, k) != 1)
-            hecdsa256_vli_sub(k, k, curve->n);
+        hecdsa256_vli_modsub(k, k, curve->n, curve->n);
         hecdsa256_eccpoint_mult(curve,&p, &curve_g, k, NULL);
         if(hecdsa256_vli_cmp(curve->n, p.x) != 1)
             hecdsa256_vli_sub(p.x, p.x, curve->n);
+        if(hecdsa256_vli_iszero(p.x))
+            continue;
+        hecdsa256_ecc_bytes2native(tmp, private_key);
+        hecdsa256_vli_modmult_secret(s, p.x, tmp, curve->n);
+        hecdsa256_ecc_bytes2native(tmp, hash256);
+        hecdsa256_vli_modadd(s, tmp, s, curve->n);
+        hecdsa256_vli_modinv_secret(k, k, curve->n);
+        hecdsa256_vli_modmult_secret(s, s, k, curve->n);
+        if(hecdsa256_vli_iszero(s))
+            continue;
+        break;
     }
-    while(hecdsa256_vli_iszero(p.x));
     hecdsa256_ecc_native2bytes(signature, p.x);
-    hecdsa256_ecc_bytes2native(tmp, private_key);
-    hecdsa256_vli_modmult(s, p.x, tmp, curve->n);
-    hecdsa256_ecc_bytes2native(tmp, hash256);
-    hecdsa256_vli_modadd(s, tmp, s, curve->n);
-    hecdsa256_vli_modinv(k, k, curve->n);
-    hecdsa256_vli_modmult(s, s, k, curve->n);
     hecdsa256_ecc_native2bytes(signature + HECDSA256_BYTES, s);
+    hsecure_zero(k,sizeof(k));
+    hsecure_zero(tmp,sizeof(tmp));
+    hsecure_zero(s,sizeof(s));
+    hsecure_zero(&p,sizeof(p));
 
     return 1;
 }
@@ -891,7 +972,10 @@ int hecdsa256_verify(const hecdsa256_curve_t *curve,const hecdsa256_public_key_t
 
 
 
-    hecdsa256_ecc_point_decompress(curve,&lpublic, public_key);
+    if(!hecdsa256_ecc_point_decompress(curve,&lpublic, public_key))
+    {
+        return 0;
+    }
     hecdsa256_ecc_bytes2native(r, signature);
     hecdsa256_ecc_bytes2native(s, signature + HECDSA256_BYTES);
     if(hecdsa256_vli_iszero(r) || hecdsa256_vli_iszero(s))

@@ -8,8 +8,13 @@
  **************************************************************/
 #ifndef __HED25519_GETRANDOM_H__
 #define __HED25519_GETRANDOM_H__
-#include "stdlib.h"
 #include "stdint.h"
+#include "stdbool.h"
+#include "stdlib.h"
+
+#ifndef HED25519_GETRANDOM
+#include "hdefaults.h"
+#endif
 
 #ifdef __cplusplus
 extern "C"
@@ -17,7 +22,6 @@ extern "C"
 #endif // __cplusplus
 
 #ifndef HED25519_GETRANDOM
-#include "hdefaults.h"
 #define HED25519_GETRANDOM(buffer,buffer_length,flags) hgetrandom(buffer,buffer_length,flags)
 #endif // HED25519_GETRANDOM
 
@@ -30,9 +34,17 @@ extern "C"
 
 int hed25519_rand(void);
 
+/** \brief 一次性读取随机字节
+ *
+ * \param buffer void* 输出缓冲区
+ * \param length size_t 字节数
+ * \return bool 是否成功,失败时buffer被清零
+ *
+ */
+bool hed25519_rand_bytes(void *buffer,size_t length);
+
 #ifdef __cplusplus
 }
 #endif // __cplusplus
-
 
 #endif // __HED25519_GETRANDOM_H__

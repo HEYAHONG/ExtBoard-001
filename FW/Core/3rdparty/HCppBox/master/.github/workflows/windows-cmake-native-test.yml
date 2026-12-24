@@ -1,0 +1,377 @@
+# This workflow builds and tests the CMake project natively on Windows using
+# MSVC (the Visual Studio toolchain provided by the runner image). It builds
+# both the x64 and the x86 (32-bit) architectures in a matrix.
+name: windows cmake native test
+
+on:
+  push:
+    tags: [testing]
+
+env:
+  # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
+  BUILD_TYPE: Release
+  # Use NMake Makefiles instead of the Visual Studio (IDE) generator: the
+  # htools subdirectory is added with EXCLUDE_FROM_ALL, which excludes its
+  # targets from Visual Studio solution/project files. NMake Makefiles is a
+  # non-IDE (single-configuration) generator and keeps every target buildable.
+  CMAKE_GENERATOR: NMake Makefiles
+  # NMake Makefiles is single-configuration. Export the build type so that the
+  # nested htools builds (which do not pass CMAKE_BUILD_TYPE) also use Release.
+  CMAKE_BUILD_TYPE: Release
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    strategy:
+      # Keep the other architecture running even if one of them fails.
+      fail-fast: false
+      matrix:
+        include:
+          # Dynamic vcpkg triplets are required so the runtime DLLs can be
+          # packaged next to the executables.
+          - arch: x64
+            triplet: x64-windows
+            vcvars: vcvars64.bat
+          - arch: x86
+            triplet: x86-windows
+            vcvars: vcvars32.bat
+    env:
+      VCPKG_TRIPLET: ${{ matrix.triplet }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      VCVARS: ${{ matrix.vcvars }}
+
+    steps:
+      - name: Checkout
+        # Retry once if the initial clone/fetch fails due to a network error.
+        id: checkout
+        uses: actions/checkout@v5
+        continue-on-error: true
+
+      - name: Checkout (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v5
+
+      - name: Setup MSVC environment
+        # NMake Makefiles needs the MSVC developer environment (cl, nmake).
+        # Detect the installed Visual Studio instance and import the variables
+        # configured by vcvars64.bat (x64) or vcvars32.bat (x86) into later
+        # steps. The detected version is also used for the msvcXXXX part of the
+        # release asset names.
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          $vsVersion = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationVersion
+          if (-not $vsPath -or -not $vsVersion) {
+            throw 'No Visual Studio installation with the MSVC toolchain was found.'
+          }
+
+          $vsMajor = [int]($vsVersion.Split('.')[0])
+          $vsYear = switch ($vsMajor) {
+            16 { '2019' }
+            17 { '2022' }
+            18 { '2026' }
+            default { throw "Unsupported Visual Studio version: $vsVersion" }
+          }
+          "MSVC_VERSION=msvc$vsYear" >> $env:GITHUB_ENV
+          Write-Host "MSVC toolchain: $vsVersion (Visual Studio $vsMajor $vsYear)"
+
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\$env:VCVARS"
+          if (-not (Test-Path $vcvars)) {
+            throw "$env:VCVARS not found: $vcvars"
+          }
+
+          # Run the vcvars batch file in cmd and copy the resulting environment
+          # into GITHUB_ENV. GitHub's reserved variables must not be
+          # overwritten.
+          Write-Host "MSVC target architecture: $env:TARGET_ARCH ($env:VCVARS)"
+          $batFile = Join-Path $env:RUNNER_TEMP 'setup-msvc.bat'
+          Set-Content -Path $batFile -Encoding ASCII `
+            -Value "@call `"$vcvars`" >nul`r`n@set"
+          $skip = '^(GITHUB_|RUNNER_|ACTIONS_|INPUT_|STATE_)'
+          cmd /c $batFile | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $Matches[1] -notmatch $skip) {
+              "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV
+            }
+          }
+          Remove-Item $batFile -Force
+
+      - name: Install vcpkg dependencies
+        # libserialport is not in the official vcpkg registry, so it is
+        # provided by the local overlay port under .github/vcpkg-ports/.
+        # pkgconf is installed because htools detects freetype and
+        # libserialport with pkg-config.
+        # Only the OpenCV modules used by imageresourcegenerate are enabled
+        # (core/imgproc/imgcodecs are always built; only image codecs are
+        # selectable features) to avoid the heavy default dnn/gapi features.
+        # TIFF is deliberately not enabled: its find_dependency() makes the
+        # OpenCV export fail with "cmake_policy PUSH without matching POP"
+        # when TIFF is not resolved in this project context (OpenCV 4.14).
+        shell: pwsh
+        env:
+          VCPKG_DISABLE_METRICS: "1"
+        run: |
+          # The MSVC environment points VCPKG_ROOT at the Visual Studio bundled
+          # copy; align it with the vcpkg used by this workflow.
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+
+          # vcpkg downloads many archives (GitHub, GitLab, MSYS2, ...). Retry
+          # transient network failures; already-built packages are resumed on
+          # the next attempt.
+          # pcre2 is promoted to a direct request with [core] so wxWidgets does
+          # not enable its JIT feature, which needs an api.github.com gitlink
+          # lookup (rate limited on shared runner IPs).
+          # openssl makes hhttp/hhttpd build with TLS support: their CMakeLists
+          # define HAVE_OPENSSL when find_package(OpenSSL) succeeds.
+          $maxAttempts = 5
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            Write-Host "vcpkg install: attempt $attempt of $maxAttempts"
+            & $vcpkg install `
+              "opencv4[core,jpeg,png,webp]" `
+              "wxwidgets[webview]" freetype libserialport libevent `
+              openssl pkgconf `
+              "pcre2[core]" `
+              --triplet $env:VCPKG_TRIPLET `
+              --overlay-ports="${env:GITHUB_WORKSPACE}/.github/vcpkg-ports" `
+              --clean-after-build
+            if ($LASTEXITCODE -eq 0) {
+              break
+            }
+            if ($attempt -eq $maxAttempts) {
+              Write-Host "vcpkg install failed after $maxAttempts attempts."
+              exit $LASTEXITCODE
+            }
+            $delay = 30 * $attempt
+            Write-Warning "vcpkg install failed (exit $LASTEXITCODE); retrying in $delay seconds."
+            Start-Sleep -Seconds $delay
+          }
+
+          $root = $env:VCPKG_INSTALLATION_ROOT -replace '\\', '/'
+          $installed = "$root/installed/$env:VCPKG_TRIPLET"
+          # Runner-specific toolchain wrapper: chain the vcpkg toolchain and
+          # teach FindwxWidgets the vcpkg Windows layout (Release libs in lib/,
+          # Debug libs in debug/lib), then point FindOpenSSL at the same tree so
+          # hhttp/hhttpd are compiled with TLS support. This file lives in
+          # RUNNER_TEMP, not in the repository, and is inherited by the nested
+          # htools builds too.
+          $ciToolchain = Join-Path $env:RUNNER_TEMP 'vcpkg-ci-toolchain.cmake'
+          @'
+          include("$ENV{VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake")
+
+          # NOTE: WIN32 is not defined yet while a toolchain file is being
+          # processed, so do not guard this with if(WIN32). Build the path from
+          # runner environment variables (normalized to forward slashes so it
+          # matches the path FindwxWidgets later caches).
+          file(TO_CMAKE_PATH "$ENV{VCPKG_INSTALLATION_ROOT}" _wx_vcpkg_base)
+          set(_wx_vcpkg_root "${_wx_vcpkg_base}/installed/$ENV{VCPKG_TRIPLET}")
+          message(STATUS "WXWRAP root=${_wx_vcpkg_root}")
+          if(EXISTS "${_wx_vcpkg_root}/include/wx/wx.h")
+              set(wxWidgets_ROOT_DIR "${_wx_vcpkg_root}" CACHE PATH "" FORCE)
+              set(WX_ROOT_DIR "${_wx_vcpkg_root}" CACHE INTERNAL "" FORCE)
+              set(wxWidgets_LIB_DIR "${_wx_vcpkg_root}/lib" CACHE PATH "" FORCE)
+              set(WX_LIB_DIR "${_wx_vcpkg_root}/lib" CACHE INTERNAL "" FORCE)
+              set(wxWidgets_CONFIGURATION mswu CACHE STRING "" FORCE)
+              set(wxWidgets_USE_REL_AND_DBG OFF CACHE BOOL "" FORCE)
+          endif()
+          # hhttp/hhttpd use find_package(OpenSSL); FindOpenSSL searches
+          # OPENSSL_ROOT_DIR before the default system locations.
+          set(OPENSSL_ROOT_DIR "${_wx_vcpkg_root}" CACHE PATH "" FORCE)
+          unset(_wx_vcpkg_root)
+          unset(_wx_vcpkg_base)
+          '@ | Set-Content -Path $ciToolchain -Encoding ASCII
+          "CMAKE_TOOLCHAIN_FILE=$($ciToolchain -replace '\\', '/')" >> $env:GITHUB_ENV
+          "VCPKG_DEFAULT_TRIPLET=$env:VCPKG_TRIPLET" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          # pkgconf provides pkg-config, which htools uses for freetype and
+          # libserialport detection.
+          "PKG_CONFIG=$installed/tools/pkgconf/pkgconf.exe" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$installed/lib/pkgconfig;$installed/share/pkgconfig" >> $env:GITHUB_ENV
+          # Required to run tools/tests that link against vcpkg libraries.
+          "$installed/bin" >> $env:GITHUB_PATH
+          "$installed/tools/pkgconf" >> $env:GITHUB_PATH
+
+      - name: Report third-party detection
+        # CI sanity check: print what the same vcpkg toolchain resolves for
+        # OpenCV, wxWidgets, libserialport and OpenSSL (the libraries used by
+        # htools).
+        shell: pwsh
+        run: |
+          $checkDir = Join-Path $env:RUNNER_TEMP 'depcheck'
+          New-Item -ItemType Directory -Force -Path $checkDir | Out-Null
+          @'
+          cmake_minimum_required(VERSION 3.25)
+          project(depcheck CXX)
+          include(FindPkgConfig)
+          find_package(OpenCV QUIET)
+          find_package(OpenSSL QUIET)
+          find_package(wxWidgets 3.2.0 QUIET)
+          set(_wx_found "${wxWidgets_FOUND}")
+          set(_wx_ver "${wxWidgets_VERSION}")
+          set(_wx_lib "${wxWidgets_LIB_DIR}")
+          set(_wx_cfg "${wxWidgets_CONFIGURATION}")
+          set(_wx_inc "${wxWidgets_INCLUDE_DIRS}")
+          set(_wx_libs "${wxWidgets_LIBRARIES}")
+          pkg_check_modules(LIBSERIALPORT QUIET libserialport)
+          pkg_check_modules(LIBEVENT QUIET libevent)
+          pkg_check_modules(LIBEVENT_CORE QUIET libevent_core)
+          pkg_check_modules(LIBEVENT_EXTRA QUIET libevent_extra)
+          message(STATUS "DEPCHECK OpenCV_FOUND=${OpenCV_FOUND} OPENCV_FOUND=${OPENCV_FOUND} OpenCV_DIR=${OpenCV_DIR}")
+          message(STATUS "DEPCHECK OPENSSL_FOUND=${OPENSSL_FOUND} ver=${OPENSSL_VERSION} ssl=${OPENSSL_SSL_LIBRARY} crypto=${OPENSSL_CRYPTO_LIBRARY}")
+          message(STATUS "DEPCHECK wx found=${_wx_found} ver=${_wx_ver} lib=${_wx_lib} cfg=${_wx_cfg}")
+          message(STATUS "DEPCHECK wx inc=${_wx_inc} libs=${_wx_libs}")
+          message(STATUS "DEPCHECK LIBSERIALPORT_FOUND=${LIBSERIALPORT_FOUND} version=${LIBSERIALPORT_VERSION}")
+          message(STATUS "DEPCHECK LIBEVENT_FOUND=${LIBEVENT_FOUND} CORE=${LIBEVENT_CORE_FOUND} EXTRA=${LIBEVENT_EXTRA_FOUND} version=${LIBEVENT_VERSION}")
+          foreach(_f "${wxWidgets_ROOT_DIR}/include/wx/wx.h" "${_wx_lib}/mswu/wx/setup.h")
+            if(EXISTS "${_f}")
+              message(STATUS "DEPCHECK exists ${_f}")
+            else()
+              message(STATUS "DEPCHECK missing ${_f}")
+            endif()
+          endforeach()
+          file(GLOB _wxlibs "${_wx_lib}/*base*" "${_wx_lib}/*core*")
+          message(STATUS "DEPCHECK wxlibs=${_wxlibs}")
+          '@ | Set-Content -Path (Join-Path $checkDir 'CMakeLists.txt') -Encoding ASCII
+          cmake -S $checkDir -B (Join-Path $checkDir 'build') `
+            -G "$env:CMAKE_GENERATOR" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:CMAKE_TOOLCHAIN_FILE" `
+            -DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET `
+            -DVCPKG_TRACE_FIND_PACKAGE=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/$env:VCPKG_TRIPLET"
+          Write-Host '--- wxwidgets package files ---'
+          Get-ChildItem (Join-Path $installed 'share/wxwidgets') -Force -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name
+          Write-Host "wrapper: $(Test-Path (Join-Path $installed 'share/wxwidgets/vcpkg-cmake-wrapper.cmake'))"
+          Write-Host "header:  $(Test-Path (Join-Path $installed 'include/wx/wx.h'))"
+          Get-ChildItem (Join-Path $installed 'lib') -Filter 'wx*' -ErrorAction SilentlyContinue |
+            Select-Object -First 15 -ExpandProperty Name
+
+      - name: Configure CMake
+        # Configure CMake in a 'build' subdirectory. CMAKE_BUILD_TYPE is used
+        # by the single-configuration NMake Makefiles generator.
+        # See https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html
+        # CMAKE_INSTALL_PREFIX is redirected into the build tree so that the
+        # install step does not need write access to Program Files.
+        shell: pwsh
+        run: >-
+          cmake -B "${env:GITHUB_WORKSPACE}/build"
+          -G "$env:CMAKE_GENERATOR"
+          -DCMAKE_TOOLCHAIN_FILE="$env:CMAKE_TOOLCHAIN_FILE"
+          -DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET
+          -DCMAKE_BUILD_TYPE=$env:BUILD_TYPE
+          -DCMAKE_INSTALL_PREFIX="${env:GITHUB_WORKSPACE}/build/install"
+          test
+
+      - name: Build
+        # Build your program with the given configuration
+        shell: pwsh
+        run: >-
+          cmake --build "${env:GITHUB_WORKSPACE}/build" &&
+          cmake --build "${env:GITHUB_WORKSPACE}/build" -t htools
+
+      - name: Test
+        working-directory: ${{ github.workspace }}/build
+        shell: pwsh
+        run: |
+          & "./HBoxTest/HBoxTest.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./HRCTest/HRCTest.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./HCPPObjectTest/HCPPObjectTest.exe"
+          exit $LASTEXITCODE
+
+      - name: Install
+        # The test project installs its targets into ${CMAKE_BINARY_DIR}/test
+        # (bin/ and lib/). Third-party install rules go to the redirected
+        # CMAKE_INSTALL_PREFIX inside the build tree.
+        shell: pwsh
+        run: >-
+          cmake --build "${env:GITHUB_WORKSPACE}/build" --target install
+
+      - name: Copy vcpkg runtime DLLs
+        # The htools executables are installed into build/htools/bin. Copy the
+        # runtime DLLs of the vcpkg libraries next to them so the packaged
+        # tools are self-contained (OpenCV, wxWidgets, freetype,
+        # libserialport, libevent, OpenSSL and their dependencies).
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/$env:VCPKG_TRIPLET/bin"
+          $dst = Join-Path $env:GITHUB_WORKSPACE 'build/htools/bin'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Copy-Item -Path (Join-Path $src '*.dll') -Destination $dst -Force
+          Get-ChildItem -Path $dst -Filter '*.dll' |
+            Select-Object -ExpandProperty Name
+
+      - name: Resolve release asset name
+        # Only publish from pushes to master; pull requests from forks have a
+        # read-only GITHUB_TOKEN and cannot upload release assets.
+        # The name is derived at runtime from the target architecture and the
+        # detected Visual Studio (MSVC) toolchain, e.g.
+        # htools-windows-msvc2026-x64-snapshot.zip,
+        # htools-windows-msvc2026-x86-snapshot.zip,
+        # test-windows-msvc2026-x64-snapshot.zip, etc.
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $os = ${env:RUNNER_OS}.ToLowerInvariant()
+          $arch = $env:TARGET_ARCH.ToLowerInvariant()
+          $suffix = "$os-$($env:MSVC_VERSION)-$arch-snapshot.zip"
+          "HTOOLS_ASSET=htools-$suffix" >> $env:GITHUB_ENV
+          "TEST_ASSET=test-$suffix" >> $env:GITHUB_ENV
+          Write-Host "Release assets: htools-$suffix, test-$suffix"
+
+      - name: Package htools
+        # Use the tar command shipped with Windows (C:\Windows\System32\tar.exe,
+        # bsdtar); `-a` selects the zip format from the .zip extension. Call it
+        # by full path because the GNU tar bundled with Git (which cannot create
+        # zip archives) may also be present on PATH.
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -C "${env:GITHUB_WORKSPACE}/build" `
+            -a -c -f "${env:GITHUB_WORKSPACE}/${env:HTOOLS_ASSET}" htools
+          exit $LASTEXITCODE
+
+      - name: Package test
+        # Package the test project's install tree (${CMAKE_BINARY_DIR}/test).
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          & $tar -C "${env:GITHUB_WORKSPACE}/build" `
+            -a -c -f "${env:GITHUB_WORKSPACE}/${env:TEST_ASSET}" test
+          exit $LASTEXITCODE
+
+      - name: Upload snapshots to testing release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $maxAttempts = 5
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            Write-Host "gh release upload: attempt $attempt of $maxAttempts"
+            & gh release upload testing `
+              "${env:GITHUB_WORKSPACE}/${env:HTOOLS_ASSET}" `
+              "${env:GITHUB_WORKSPACE}/${env:TEST_ASSET}" `
+              --clobber
+            if ($LASTEXITCODE -eq 0) {
+              break
+            }
+            if ($attempt -eq $maxAttempts) {
+              Write-Host "gh release upload failed after $maxAttempts attempts."
+              exit $LASTEXITCODE
+            }
+            $delay = 10 * $attempt
+            Write-Warning "gh release upload failed (exit $LASTEXITCODE); retrying in $delay seconds."
+            Start-Sleep -Seconds $delay
+          }

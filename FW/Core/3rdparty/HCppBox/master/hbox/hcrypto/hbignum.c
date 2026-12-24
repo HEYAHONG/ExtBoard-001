@@ -33,6 +33,10 @@
 #define HUINT544  1
 #endif // HUINT544
 
+#ifndef HUINT896
+#define HUINT896  1
+#endif // HUINT896
+
 #ifndef HUINT1024
 #define HUINT1024  1
 #endif // HUINT1024
@@ -75,5 +79,13 @@
 #define HUINT8224 1
 #endif // HUINT8224
 
+#ifndef HUINT12288
+#define HUINT12288 1
+#endif // HUINT12288
+#ifndef HUINT16384
+#define HUINT16384 1
+#endif // HUINT16384
+
 #include "hbignum/huint.c"
+#include "hbignum/huintdynamic.c"
 

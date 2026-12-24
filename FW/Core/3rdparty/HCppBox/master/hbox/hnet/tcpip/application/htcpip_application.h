@@ -9,17 +9,8 @@
 #ifndef __HTCPIP_APPLICATION_H__
 #define __HTCPIP_APPLICATION_H__
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif // __cplusplus
-
 #include "hsntp/hsntp.h"
 #include "hhttp/hhttp.h"
-
-#ifdef __cplusplus
-}
-#endif // __cplusplus
-
+#include "hdns/hdns.h"
 
 #endif // __HTCPIP_APPLICATION_H__

@@ -59,7 +59,8 @@ void huint576_load(huint576_t *num,const uint8_t *bytes,size_t bytes_count)
     }
 
     //清零剩余值
-    for(size_t i=(max_index+1); i< (sizeof(num->val)/sizeof(num->val[0])); i++)
+    size_t clear_start=(bytes_count==0)?0:(max_index+1);
+    for(size_t i=clear_start; i< (sizeof(num->val)/sizeof(num->val[0])); i++)
     {
         num->val[i]=0;
     }
@@ -123,7 +124,8 @@ void huint576_load_be(huint576_t *num,const uint8_t *bytes,size_t bytes_count)
     }
 
     //清零剩余值
-    for(size_t i=(max_index+1); i< (sizeof(num->val)/sizeof(num->val[0])); i++)
+    size_t clear_start=(bytes_count==0)?0:(max_index+1);
+    for(size_t i=clear_start; i< (sizeof(num->val)/sizeof(num->val[0])); i++)
     {
         num->val[i]=0;
     }
@@ -825,6 +827,89 @@ void huint576_power_with_external_state(huint576_state_t * state,huint576_t *dst
     huint576_power(&state->state[0],&state->state[1],&state->state[2],dst,src1,src2);
 }
 
+static bool huint576_mul_checked(huint576_t *dst,const huint576_t *src1,const huint576_t *src2)
+{
+    if(dst==NULL || src1==NULL || src2==NULL)
+    {
+        return false;
+    }
+    const size_t words=sizeof(dst->val)/sizeof(dst->val[0]);
+    huint576_t result;
+    huint576_load_uint32(&result,0);
+    for(size_t i=0; i<words; i++)
+    {
+        uint32_t factor=src2->val[i];
+        if(factor==0)
+        {
+            continue;
+        }
+        uint64_t carry=0;
+        for(size_t j=0; (i+j)<words; j++)
+        {
+            uint64_t cur=(uint64_t)src1->val[j]*factor + result.val[i+j] + carry;
+            result.val[i+j]=(uint32_t)cur;
+            carry=cur>>32;
+        }
+        if(carry!=0)
+        {
+            return false;
+        }
+        for(size_t j=words-i; j<words; j++)
+        {
+            if(src1->val[j]!=0)
+            {
+                return false;
+            }
+        }
+    }
+    huint576_copy(dst,&result);
+    return true;
+}
+
+static bool huint576_power_checked(huint576_t *state,huint576_t *state1,huint576_t *state2,huint576_t *dst,const huint576_t *src1,const huint576_t *src2)
+{
+    if(state==NULL || state1==NULL || state2==NULL || dst==NULL || src1==NULL || src2==NULL)
+    {
+        return false;
+    }
+
+    huint576_load_uint32(state,0);
+    huint576_load_uint32(dst,1);
+    if(huint576_compare(src1,state)==0)
+    {
+        huint576_load_uint32(dst,0);
+        return true;
+    }
+    if(huint576_compare(src2,state)==0)
+    {
+        huint576_load_uint32(dst,1);
+        return true;
+    }
+
+    size_t exponent_bits=HUINT576_BITS_COUNT-huint576_clz(src2);
+    huint576_copy(state,src1);
+    for(size_t i=0; i<exponent_bits; i++)
+    {
+        if(huint576_bit(src2,i))
+        {
+            if(!huint576_mul_checked(state1,dst,state))
+            {
+                return false;
+            }
+            huint576_copy(dst,state1);
+        }
+        if((i+1)<exponent_bits)
+        {
+            if(!huint576_mul_checked(state2,state,state))
+            {
+                return false;
+            }
+            huint576_copy(state,state2);
+        }
+    }
+    return true;
+}
+
 void huint576_root(huint576_t *state,huint576_t *state1,huint576_t *state2,huint576_t *state3,huint576_t *state4,huint576_t *dst,const huint576_t *src,size_t index)
 {
     if(state==NULL || state1==NULL || state2==NULL || state3==NULL || state4==NULL || dst==NULL || src==NULL || index == 0)
@@ -841,18 +926,26 @@ void huint576_root(huint576_t *state,huint576_t *state1,huint576_t *state2,huint
     huint576_load_uint32(dst,0);
     huint576_load_uint64(state4,index);
 
-    size_t dst_max_bit=(HUINT576_BITS_COUNT-huint576_clz(src)+index-1)/index;
-
-    if(dst_max_bit*index > HUINT576_BITS_COUNT)
+    size_t bit_length=HUINT576_BITS_COUNT-huint576_clz(src);
+    size_t dst_max_bit=bit_length/index;
+    if((bit_length%index)!=0)
     {
-        dst_max_bit--;
+        dst_max_bit++;
+    }
+
+    if(dst_max_bit>(HUINT576_BITS_COUNT/index))
+    {
+        if(dst_max_bit>0)
+        {
+            dst_max_bit--;
+        }
     }
 
     for(size_t i=0; i<=dst_max_bit; i++)
     {
         huint576_bit_set(dst,dst_max_bit-i);
-        huint576_power(state,state1,state2,state3,dst,state4);
-        int compare_ret=huint576_compare(state3,src);
+        bool overflow=!huint576_power_checked(state,state1,state2,state3,dst,state4);
+        int compare_ret=overflow?1:huint576_compare(state3,src);
         if(compare_ret == 0)
         {
             break;
@@ -880,55 +973,318 @@ void huint576_root_with_external_state(huint576_state_t * state,huint576_t *dst,
     huint576_root(&state->state[0],&state->state[1],&state->state[2],&state->state[3],&state->state[4],dst,src,index);
 }
 
-void huint576_power_mod(huint576_t *state,huint576_t *state1,huint576_t *state2,huint576_t *state3,huint576_t *dst,const huint576_t *src1,const huint576_t *src2,const huint576_t *src3)
+#define HUINT576_WORDS_COUNT (HUINT576_BITS_COUNT/32)
+
+static uint32_t huint576_mont_n0(uint32_t modulus_low)
 {
-    if(state == NULL || state1==NULL || state2== NULL || state3 == NULL || dst==NULL || src1==NULL || src2 == NULL)
+    uint32_t inv=1;
+    for(uint32_t i=0; i<5; i++)
+    {
+        inv*=(uint32_t)(2U-modulus_low*inv);
+    }
+    return (uint32_t)(0U-inv);
+}
+
+static bool huint576_words_ge(const huint576_t *value,const huint576_t *modulus,size_t words)
+{
+    for(size_t i=words; i>0; i--)
+    {
+        if(value->val[i-1]>modulus->val[i-1])
+        {
+            return true;
+        }
+        if(value->val[i-1]<modulus->val[i-1])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void huint576_mod_sub_cond(huint576_t *value,const huint576_t *modulus,bool force,size_t words)
+{
+    if(!force && !huint576_words_ge(value,modulus,words))
+    {
+        return;
+    }
+    uint64_t borrow=0;
+    for(size_t i=0; i<words; i++)
+    {
+        uint64_t sub=(uint64_t)modulus->val[i]+borrow;
+        uint64_t cur=value->val[i];
+        if(cur<sub)
+        {
+            value->val[i]=(uint32_t)(cur+0x100000000ULL-sub);
+            borrow=1;
+        }
+        else
+        {
+            value->val[i]=(uint32_t)(cur-sub);
+            borrow=0;
+        }
+    }
+}
+
+static void huint576_mod_double(huint576_t *value,const huint576_t *modulus,size_t words)
+{
+    uint32_t carry=(uint32_t)(value->val[words-1]>>31);
+    for(size_t i=words-1; i>0; i--)
+    {
+        value->val[i]=(value->val[i]<<1)|(value->val[i-1]>>31);
+    }
+    value->val[0]<<=1;
+    huint576_mod_sub_cond(value,modulus,carry!=0,words);
+}
+
+static void huint576_mod_add(huint576_t *value,const huint576_t *addend,const huint576_t *modulus,size_t words)
+{
+    uint64_t carry=0;
+    for(size_t i=0; i<words; i++)
+    {
+        uint64_t sum=(uint64_t)value->val[i]+addend->val[i]+carry;
+        value->val[i]=(uint32_t)sum;
+        carry=sum>>32;
+    }
+    huint576_mod_sub_cond(value,modulus,carry!=0,words);
+}
+
+static void huint576_mod_reduce(huint576_t *out,const huint576_t *value,const huint576_t *modulus,size_t words)
+{
+    for(size_t i=0; i<HUINT576_WORDS_COUNT; i++)
+    {
+        out->val[i]=0;
+    }
+    size_t bits=HUINT576_BITS_COUNT-huint576_clz(value);
+    for(size_t k=bits; k>0; k--)
+    {
+        size_t bit_index=k-1;
+        uint32_t bit=(value->val[bit_index/32]>>(bit_index%32))&1U;
+        uint32_t carry=(uint32_t)(out->val[words-1]>>31);
+        for(size_t i=words-1; i>0; i--)
+        {
+            out->val[i]=(out->val[i]<<1)|(out->val[i-1]>>31);
+        }
+        out->val[0]=(out->val[0]<<1)|bit;
+        huint576_mod_sub_cond(out,modulus,carry!=0,words);
+    }
+}
+
+static void huint576_mod_mul(huint576_t *out,const huint576_t *a,const huint576_t *b,const huint576_t *modulus,size_t words)
+{
+    for(size_t i=0; i<HUINT576_WORDS_COUNT; i++)
+    {
+        out->val[i]=0;
+    }
+    size_t bits=HUINT576_BITS_COUNT-huint576_clz(b);
+    for(size_t k=bits; k>0; k--)
+    {
+        huint576_mod_double(out,modulus,words);
+        if(huint576_bit(b,k-1))
+        {
+            huint576_mod_add(out,a,modulus,words);
+        }
+    }
+}
+
+static void huint576_mont_enter(huint576_t *value,const huint576_t *modulus,size_t words)
+{
+    size_t bits=words*32;
+    for(size_t i=0; i<bits; i++)
+    {
+        huint576_mod_double(value,modulus,words);
+    }
+}
+
+static void huint576_mont_mul(huint576_t *out,const huint576_t *a,const huint576_t *b,const huint576_t *modulus,uint32_t n0,size_t words)
+{
+    for(size_t i=0; i<HUINT576_WORDS_COUNT; i++)
+    {
+        out->val[i]=0;
+    }
+    uint32_t t_high=0;
+    for(size_t i=0; i<words; i++)
+    {
+        uint64_t carry=0;
+        uint32_t bi=b->val[i];
+        for(size_t j=0; j<words; j++)
+        {
+            uint64_t sum=(uint64_t)out->val[j]+(uint64_t)a->val[j]*(uint64_t)bi+carry;
+            out->val[j]=(uint32_t)sum;
+            carry=sum>>32;
+        }
+        uint64_t high_sum=(uint64_t)t_high+carry;
+        t_high=(uint32_t)high_sum;
+        uint32_t extra=(uint32_t)(high_sum>>32);
+
+        uint32_t m=(uint32_t)(out->val[0]*n0);
+        uint64_t reduce=(uint64_t)out->val[0]+(uint64_t)m*(uint64_t)modulus->val[0];
+        carry=reduce>>32;
+        for(size_t j=1; j<words; j++)
+        {
+            uint64_t sum=(uint64_t)out->val[j]+(uint64_t)m*(uint64_t)modulus->val[j]+carry;
+            out->val[j-1]=(uint32_t)sum;
+            carry=sum>>32;
+        }
+        uint64_t top=(uint64_t)t_high+carry;
+        out->val[words-1]=(uint32_t)top;
+        t_high=extra+(uint32_t)(top>>32);
+    }
+    while(t_high!=0 || huint576_words_ge(out,modulus,words))
+    {
+        uint64_t borrow=0;
+        for(size_t j=0; j<words; j++)
+        {
+            uint64_t sub=(uint64_t)modulus->val[j]+borrow;
+            uint64_t cur=out->val[j];
+            if(cur<sub)
+            {
+                out->val[j]=(uint32_t)(cur+0x100000000ULL-sub);
+                borrow=1;
+            }
+            else
+            {
+                out->val[j]=(uint32_t)(cur-sub);
+                borrow=0;
+            }
+        }
+        if(t_high>=borrow)
+        {
+            t_high-=(uint32_t)borrow;
+        }
+        else
+        {
+            break;
+        }
+    }
+}
+
+static void huint576_power_mod_core(huint576_t *state,huint576_t *state1,huint576_t *state2,huint576_t *state3,huint576_t *dst,const huint576_t *src1,const huint576_t *src2,const huint576_t *src3)
+{
+    if(state == NULL || state1==NULL || state2== NULL || state3 == NULL || dst==NULL || src1==NULL || src2 == NULL || src3==NULL)
     {
         return;
     }
 
-    huint576_load_uint32(state,0);
-    huint576_load_uint32(dst,1);
-    if(huint576_compare(src1,state)==0 )
+    huint576_t *base=state;
+    huint576_t *modulus=state1;
+    huint576_t *result=state2;
+    huint576_t *temp=state3;
+    huint576_copy(base,src1);
+    huint576_copy(modulus,src3);
+
+    if(huint576_t_is_zero(base))
     {
         //底数为0
         huint576_load_uint32(dst,0);
         return;
     }
-    if(huint576_compare(src2,state)==0 )
+    if(huint576_t_is_zero(src2))
     {
-        //任意数的0次方=1
+        //任意非零数的0次方=1
+        huint576_load_uint32(dst,1);
+        return;
+    }
+    if(huint576_t_is_zero(modulus) || huint576_t_is_one(modulus))
+    {
+        //模数为0或1时，非零数正次方取模结果为0
+        huint576_load_uint32(dst,0);
+        return;
+    }
+
+    size_t words=HUINT576_WORDS_COUNT;
+    while(words>1 && modulus->val[words-1]==0)
+    {
+        words--;
+    }
+    if(huint576_compare(base,modulus)>=0)
+    {
+        huint576_mod_reduce(temp,base,modulus,words);
+        huint576_copy(base,temp);
+    }
+    if(huint576_t_is_one(base))
+    {
         huint576_load_uint32(dst,1);
         return;
     }
 
-    size_t clz2=huint576_clz(src2);
-    huint576_copy(state,src1);
-    for(size_t i=0; i<(HUINT576_BITS_COUNT - clz2); i++)
+    size_t exp_bits=HUINT576_BITS_COUNT-huint576_clz(src2);
+    if((modulus->val[0]&1U)!=0)
     {
-        if(huint576_bit(src2,i))
+        //奇数模数：使用CIOS Montgomery模乘
+        uint32_t n0=huint576_mont_n0(modulus->val[0]);
+        huint576_mont_enter(base,modulus,words);
+        huint576_copy(result,base);
+        for(size_t k=exp_bits-1; k>0; k--)
         {
-            //,结果应当乘上当前state的值(将幂函数的指数按照2进制进行拆分成乘法表达式)
-            huint576_mul(state1,state2,dst,state);
-            huint576_copy(dst,state2);
-
-            //对dst提前取模，防止计算过程溢出(先取模再做乘法=先做乘法再取模)
-            huint576_div(dst,state1,state2,state3,dst,src3);
+            huint576_mont_mul(temp,result,result,modulus,n0,words);
+            huint576_copy(result,temp);
+            if(huint576_bit(src2,k-1))
+            {
+                huint576_mont_mul(temp,result,base,modulus,n0,words);
+                huint576_copy(result,temp);
+            }
         }
-        //计算state的平方（state的平方相当于state的指数乘2，正好对应src2下一个二进制位）
-        huint576_mul(state1,state2,state,state);
-        huint576_copy(state,state2);
-
-        //对state提前取模，防止计算过程溢出(先取模再做乘法=先做乘法再取模)
-        huint576_div(state,state1,state2,state3,state,src3);
+        huint576_load_uint32(base,1);
+        huint576_mont_mul(temp,result,base,modulus,n0,words);
+        huint576_copy(dst,temp);
+        return;
     }
 
+    //偶数模数：逐位模乘回退路径
+    huint576_copy(result,base);
+    for(size_t k=exp_bits-1; k>0; k--)
+    {
+        huint576_mod_mul(temp,result,result,modulus,words);
+        huint576_copy(result,temp);
+        if(huint576_bit(src2,k-1))
+        {
+            huint576_mod_mul(temp,result,base,modulus,words);
+            huint576_copy(result,temp);
+        }
+    }
+    huint576_copy(dst,result);
+}
+
+#if defined(_MSC_VER)
+#define H_HUINT_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define H_HUINT_NOINLINE __attribute__((noinline))
+#else
+#define H_HUINT_NOINLINE
+#endif
+static H_HUINT_NOINLINE void huint576_power_mod_with_local_state(huint576_t *dst,const huint576_t *src1,const huint576_t *src2,const huint576_t *src3)
+{
+    huint576_t state[4]= {0};
+    huint576_power_mod_core(&state[0],&state[1],&state[2],&state[3],dst,src1,src2,src3);
+}
+#undef H_HUINT_NOINLINE
+
+void huint576_power_mod(huint576_t *state,huint576_t *state1,huint576_t *state2,huint576_t *state3,huint576_t *dst,const huint576_t *src1,const huint576_t *src2,const huint576_t *src3)
+{
+    if(state == NULL || state1==NULL || state2== NULL || state3 == NULL || dst==NULL || src1==NULL || src2 == NULL || src3==NULL)
+    {
+        return;
+    }
+
+    if(state==state1 || state==state2 || state==state3 ||
+       state1==state2 || state1==state3 || state2==state3 ||
+       state==src1 || state==src2 || state==src3 ||
+       state1==src1 || state1==src2 || state1==src3 ||
+       state2==src1 || state2==src2 || state2==src3 ||
+       state3==src1 || state3==src2 || state3==src3)
+    {
+        //状态槽相互别名或与输入别名时使用独立状态存储
+        huint576_power_mod_with_local_state(dst,src1,src2,src3);
+        return;
+    }
+
+    huint576_power_mod_core(state,state1,state2,state3,dst,src1,src2,src3);
 }
 
 void huint576_power_mod_with_stack(huint576_t *dst,const huint576_t *src1,const huint576_t *src2,const huint576_t *src3)
 {
     huint576_t state[4]= {0};
-    huint576_power_mod(&state[0],&state[1],&state[2],&state[3],dst,src1,src2,src3);
+    huint576_power_mod_core(&state[0],&state[1],&state[2],&state[3],dst,src1,src2,src3);
 }
 
 void huint576_power_mod_with_external_state(huint576_state_t * state,huint576_t *dst,const huint576_t *src1,const huint576_t *src2,const huint576_t *src3)

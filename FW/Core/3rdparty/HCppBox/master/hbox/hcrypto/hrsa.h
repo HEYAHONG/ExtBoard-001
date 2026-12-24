@@ -10,20 +10,16 @@
 #define __HRSA_H__
 
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif // __cplusplus
-
+#include "hrsa/hrsa_keygen.h"
+#include "hrsa/hrsa_dynamic.h"
+#include "hrsa/hrsa_key.h"
 #include "hrsa/hrsa1024.h"
 #include "hrsa/hrsa2048.h"
 #include "hrsa/hrsa3072.h"
 #include "hrsa/hrsa4096.h"
 #include "hrsa/hpkcs1.h"
-
-#ifdef __cplusplus
-}
-#endif // __cplusplus
-
+#include "hrsa/hpss.h"
+#include "hrsa/hoaep.h"
+#include "hrsa/hrsa_kem.h"
 
 #endif // __HRSA_H__

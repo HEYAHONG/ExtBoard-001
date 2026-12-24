@@ -52,6 +52,8 @@ bool hpkcs1_padding(uint8_t *data_block,size_t data_block_length,const uint8_t *
 
 /** \brief PKCS检查填充
  *
+ * 当数据块类型为HPKCS1_BT_TYPE_2时采用常量时间检查,可用于解密路径。
+ *
  * \param data_block const uint8_t* 数据块(通常是RSA数据块)
  * \param data_block_length size_t 数据块长度
  * \param data_ptr const uint8_t** 数据指针
@@ -60,6 +62,22 @@ bool hpkcs1_padding(uint8_t *data_block,size_t data_block_length,const uint8_t *
  *
  */
 bool hpkcs1_check_padding(const uint8_t *data_block,size_t data_block_length,const uint8_t **data_ptr,size_t *length_ptr);
+
+/** \brief PKCS检查填充(指定块类型)
+ *
+ * expected_bt为HPKCS1_BT_TYPE_2时采用常量时间检查,用于TLS RSA密钥交换等解密路径,
+ * 避免填充检查本身泄漏与明文填充结构相关的时序信息。
+ *
+ * \param data_block const uint8_t* 数据块(通常是RSA数据块)
+ * \param data_block_length size_t 数据块长度
+ * \param data_ptr const uint8_t** 数据指针
+ * \param length_ptr size_t* 数据长度指针
+ * \param expected_bt uint8_t 期望的块类型,HPKCS1_BT_TYPE_0、HPKCS1_BT_TYPE_1、HPKCS1_BT_TYPE_2
+ * \param require_min_ps bool 是否要求PS长度不小于HPKCS1_PS_MIN_LENGTH
+ * \return bool 填充是否成功
+ *
+ */
+bool hpkcs1_check_padding_ex(const uint8_t *data_block,size_t data_block_length,const uint8_t **data_ptr,size_t *length_ptr,uint8_t expected_bt,bool require_min_ps);
 
 #ifdef __cplusplus
 }

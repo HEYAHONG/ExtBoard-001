@@ -31,9 +31,61 @@ jobs:
         run: >-
           sudo apt-get update &&
           sudo apt-get install -y -f sdcc gcc-riscv64-unknown-elf picolibc-riscv64-unknown-elf gh
+          autoconf automake libtool libtool-bin gperf bison flex texinfo help2man
+          libncurses-dev python3-dev gawk wget curl bzip2 xz-utils unzip patch
+          file gettext pkg-config rsync meson ninja-build
+
+      - name: Build moxie-unknown-elf toolchain
+        # crosstool-NG's moxie-unknown-elf sample with C++ enabled. The build
+        # retries transient network failures internally up to 3 times.
+        run: bash .workflow/scripts/build-moxie-toolchain.sh
+
+      - name: Add moxie toolchain to PATH
+        # The toolchain is installed into /opt/moxie-unknown-elf, so its
+        # binaries are in /opt/moxie-unknown-elf/bin. MOXIE_TOOLCHAIN is also
+        # exported because the Moxie CMake toolchain file uses it for the
+        # nested ROM builds.
+        run: |
+          echo "/opt/moxie-unknown-elf/bin" >> "$GITHUB_PATH"
+          echo "MOXIE_TOOLCHAIN=/opt/moxie-unknown-elf/bin" >> "$GITHUB_ENV"
+
+      - name: Verify moxie toolchain
+        # Fail early (and show the effective PATH) if the toolchain from the
+        # previous step is not visible to later steps.
+        run: |
+          ls -ld "$(dirname "$MOXIE_TOOLCHAIN")" "$MOXIE_TOOLCHAIN"
+          ls -l "$MOXIE_TOOLCHAIN/moxie-unknown-elf-gcc" "$MOXIE_TOOLCHAIN/moxie-unknown-elf-g++" || true
+          test -x "$MOXIE_TOOLCHAIN/moxie-unknown-elf-gcc"
+          "$MOXIE_TOOLCHAIN/moxie-unknown-elf-gcc" --version
+          echo "PATH=$PATH"
+          command -v moxie-unknown-elf-gcc || true
 
       - name: Prepare Zephyr
         run: |
+          # Zephyr's build scripts require pyelftools >= 0.32; the CI image's
+          # Python venv may still contain an older version. Upgrade it in the
+          # same interpreter that Zephyr's CMake package will use later.
+          python=/opt/python/venv/bin/python
+          if ! "$python" -m pip --version >/dev/null 2>&1; then
+            "$python" -m ensurepip --upgrade
+          fi
+          for attempt in 1 2 3; do
+            if "$python" -m pip install --upgrade "pyelftools>=0.32"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          "$python" - <<'PY'
+          import elftools
+          version = elftools.__version__
+          parts = tuple(int(p) for p in version.split(".")[:2])
+          if parts < (0, 32):
+              raise SystemExit(f"pyelftools {version} is too old; need >= 0.32")
+          print(f"pyelftools {version} is ready")
+          PY
           # Only the RISC-V toolchain from the image is used, so fetch just the
           # Zephyr sources (no west modules) to keep the workspace small.
           git clone --depth 1 --branch main \
@@ -50,16 +102,20 @@ jobs:
         # Configure CMake in a 'build' subdirectory. `CMAKE_BUILD_TYPE` is only
         # required if you are using a single-configuration generator such as make.
         # See https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html
-        run: >-
-          cmake -B ${{ github.workspace }}/build
-          -DBUILD_HPLATFORMBOX_RISCV_SIM_ZEPHYR=ON
-          -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} test
+        run: |
+          export PATH="/opt/moxie-unknown-elf/bin:$PATH"
+          export MOXIE_TOOLCHAIN="/opt/moxie-unknown-elf/bin"
+          cmake -B "${{ github.workspace }}/build" \
+            -DBUILD_HPLATFORMBOX_RISCV_SIM_ZEPHYR=ON \
+            -DCMAKE_BUILD_TYPE="${{ env.BUILD_TYPE }}" test
 
       - name: Build
         # Build your program with the given configuration
-        run: >-
-          cmake --build ${{ github.workspace }}/build
-          --config ${{ env.BUILD_TYPE }} -t hplatformbox
+        run: |
+          export PATH="/opt/moxie-unknown-elf/bin:$PATH"
+          export MOXIE_TOOLCHAIN="/opt/moxie-unknown-elf/bin"
+          cmake --build "${{ github.workspace }}/build" \
+            --config "${{ env.BUILD_TYPE }}" -t hplatformbox
 
       - name: Package hplatformbox
         # Only publish from pushes to master; pull requests from forks have a

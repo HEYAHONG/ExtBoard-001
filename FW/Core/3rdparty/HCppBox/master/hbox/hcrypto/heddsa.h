@@ -10,16 +10,7 @@
 #define __HEDDSA_H__
 
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif // __cplusplus
-
 #include "heddsa/hed25519.h"
-
-#ifdef __cplusplus
-}
-#endif // __cplusplus
-
+#include "heddsa/hed448.h"
 
 #endif // __HEDDSA_H__

@@ -79,7 +79,9 @@ void hlibc_env_init(void)
         extern char **environ;
         char ** env_strings=environ;
         size_t item_index=0;
+#if !defined(HDEFAULTS_OS_UNIX)
         bool all_copy_ok=true;
+#endif
         while(env_strings!=NULL && (*env_strings)!=NULL)
         {
             if(item_index < HLIBC_ENV_ITEM_COUNT)
@@ -90,7 +92,11 @@ void hlibc_env_init(void)
             }
             else
             {
+#if !defined(HDEFAULTS_OS_UNIX)
                 all_copy_ok=false;
+#endif
+                /* 超过静态数组容量：停止复制，避免游标不推进导致死循环。 */
+                break;
             }
         }
 #if  !defined(HDEFAULTS_OS_UNIX)

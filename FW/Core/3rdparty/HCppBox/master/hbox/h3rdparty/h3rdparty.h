@@ -12,6 +12,12 @@
 #include "stdarg.h"
 #include "hdefaults.h"
 
+#ifdef __cplusplus
+extern "C"
+{
+#endif // __cplusplus
+
+
 /** \brief 初始化第三方库
  *  注意：默认由hruntime组件调用
  *
@@ -23,6 +29,11 @@ void h3rdparty_init(void);
  *
  */
 void h3rdparty_loop(void);
+
+#ifdef __cplusplus
+}
+#endif // __cplusplus
+
 
 
 /*
@@ -44,6 +55,7 @@ void h3rdparty_loop(void);
 #include "h3rdparty/port/mini-rv32ima/h3rdparty_port_mini_rv32ima.h"
 #include "h3rdparty/port/uriparser/h3rdparty_port_uriparser.h"
 #include "h3rdparty/port/Z80/h3rdparty_port_Z80.h"
+#include "h3rdparty/port/libvterm/h3rdparty_port_libvterm.h"
 
 #endif // __H3RDPARTY_H__
 

@@ -14,16 +14,7 @@
  */
 
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif // __cplusplus
-
 #include "hbignum/huint.h"
-
-#ifdef __cplusplus
-}
-#endif // __cplusplus
-
+#include "hbignum/huintdynamic.h"
 
 #endif // __HBIGNUM_H__
